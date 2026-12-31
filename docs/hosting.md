@@ -41,7 +41,9 @@ Neon's Free plan has storage, compute, and transfer quotas. Keep it on Free;
 upgrade only through a separate spending decision.
 
 Anthropic's API charges remain separate from hosting. This migration does not
-make model inference free.
+make model inference free. Use `FACT_CHECK_CONCURRENCY` (default `3`),
+`DAILY_VIDEO_LIMIT` (default `20`), and `IP_DAILY_LIMIT` (default `3`) to tune
+concurrent provider load and protect free-tier Brave Search quotas.
 
 ## Verify locally
 

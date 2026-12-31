@@ -7,9 +7,6 @@ durable Postgres, with the same transactions, row lookups, and public data API.
 from contextlib import asynccontextmanager
 import re
 
-import psycopg
-from psycopg.rows import dict_row
-
 _NOW = "to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
 
 
@@ -91,6 +88,9 @@ class Connection:
 
 @asynccontextmanager
 async def connect(url):
+    import psycopg
+    from psycopg.rows import dict_row
+
     async with await psycopg.AsyncConnection.connect(
         url, row_factory=dict_row, connect_timeout=15
     ) as connection:

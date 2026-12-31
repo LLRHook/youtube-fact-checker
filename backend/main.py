@@ -379,7 +379,7 @@ def _build_completed_result(video: dict, claims: list[Claim]) -> CheckResult:
 
 
 def _build_video_summary(video: dict, claims: list[dict]) -> PublicVideoSummary:
-    """Build a PublicVideoSummary from a video row and its claims."""
+    """Build a PublicVideoSummary from a video row and its claim scoring rows."""
     return PublicVideoSummary(
         id=video["id"],
         title=video["title"],
@@ -674,9 +674,14 @@ def _calculate_public_score(claims: list[dict]) -> int:
     for c in claims:
         if c.get("category") != "fact":
             continue
-        conf = c.get("confidence", 0.5)
+        conf = c.get("confidence")
+        if conf is None:
+            conf = 0.5
+        truth = c.get("truth_percentage")
+        if truth is None:
+            truth = 50
         total_weight += conf
-        weighted_sum += c.get("truth_percentage", 50) * conf
+        weighted_sum += truth * conf
     if total_weight > 0:
         return max(0, min(100, round(weighted_sum / total_weight)))
     return 50  # No factual claims to score — return neutral
@@ -696,8 +701,8 @@ async def public_list_videos(page: int = 1, limit: int = 50):
 
     videos = await db.list_videos(status="completed", limit=limit, offset=offset)
     video_ids = [v["id"] for v in videos]
-    all_claims = await db.get_claims_for_videos(video_ids)
-    items = [_build_video_summary(v, all_claims.get(v["id"], [])).model_dump() for v in videos]
+    claim_summaries = await db.get_claim_summaries_for_videos(video_ids)
+    items = [_build_video_summary(v, claim_summaries.get(v["id"], [])).model_dump() for v in videos]
     return {
         "items": items,
         "total": total,
@@ -777,9 +782,9 @@ async def public_get_channel(channel_name: str):
         raise HTTPException(status_code=404, detail="Channel not found.")
 
     video_ids = [v["id"] for v in videos]
-    all_claims = await db.get_claims_for_videos(video_ids)
+    claim_summaries = await db.get_claim_summaries_for_videos(video_ids)
 
-    video_summaries = [_build_video_summary(v, all_claims.get(v["id"], [])) for v in videos]
+    video_summaries = [_build_video_summary(v, claim_summaries.get(v["id"], [])) for v in videos]
 
     all_scores = [vs.public_score for vs in video_summaries]
     avg_score = round(sum(all_scores) / len(all_scores), 1) if all_scores else 0

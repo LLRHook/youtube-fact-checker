@@ -1,11 +1,17 @@
 """LLM-based claim extraction from transcript text."""
 
 import logging
+import math
 import anthropic
 from backend.config import settings
 from backend.utils.json_parser import parse_llm_json
 
 logger = logging.getLogger(__name__)
+
+_SENTENCE_ENDINGS = (".", "!", "?")
+_DEFAULT_SEGMENT_WINDOW_SECONDS = 10.0
+_DEFAULT_SEGMENT_GAP_SECONDS = 2.5
+_DEFAULT_SEGMENT_MAX_CHARS = 240
 
 _anthropic_client: anthropic.Anthropic | None = None
 
@@ -54,6 +60,87 @@ Return ONLY a JSON array. If no factual claims found, return an empty array [].
 Example: [{"text": "The Great Wall of China is visible from space", "timestamp_seconds": 45, "category": "fact"}]"""
 
 
+def _safe_nonneg_float(value, default: float = 0.0, cap: float = 86400.0) -> float:
+    """Coerce a numeric value to a finite non-negative float with upper cap."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    val = float(value)
+    if not math.isfinite(val) or val < 0:
+        return default
+    return min(val, cap)
+
+
+def format_timestamped_transcript(
+    segments: list,
+    *,
+    max_window_seconds: float = _DEFAULT_SEGMENT_WINDOW_SECONDS,
+    max_gap_seconds: float = _DEFAULT_SEGMENT_GAP_SECONDS,
+    max_chars: int = _DEFAULT_SEGMENT_MAX_CHARS,
+) -> str:
+    """Compact adjacent short caption cues into timestamped utterance lines.
+
+    Reduces repetitive [MM:SS] prefix bloat and mid-sentence breaks from raw
+    auto-captions while preserving the start timestamp of every utterance.
+    """
+    lines: list[str] = []
+    group_start: float | None = None
+    group_last_end: float = 0.0
+    group_parts: list[str] = []
+    group_len = 0
+    prev_normalized = ""
+
+    def flush():
+        nonlocal group_start, group_parts, group_len
+        if group_parts and group_start is not None:
+            mins = int(group_start // 60)
+            secs = int(group_start % 60)
+            lines.append(f"[{mins:02d}:{secs:02d}] {' '.join(group_parts)}")
+        group_start = None
+        group_parts = []
+        group_len = 0
+
+    for seg in segments:
+        raw_text = getattr(seg, "text", "")
+        text = " ".join(str(raw_text).split())
+        if not text:
+            continue
+
+        normalized = text.casefold()
+        if normalized == prev_normalized:
+            continue
+        prev_normalized = normalized
+
+        start = _safe_nonneg_float(getattr(seg, "start", 0.0))
+        duration = _safe_nonneg_float(getattr(seg, "duration", 0.0))
+        end = start + duration
+
+        if group_start is not None:
+            prev_text = group_parts[-1]
+            span = start - group_start
+            gap = start - group_last_end
+            projected_len = group_len + 1 + len(text)
+            if (
+                prev_text.endswith(_SENTENCE_ENDINGS)
+                or span < 0
+                or span > max_window_seconds
+                or gap > max_gap_seconds
+                or projected_len > max_chars
+            ):
+                flush()
+
+        if group_start is None:
+            group_start = start
+            group_parts = [text]
+            group_len = len(text)
+        else:
+            group_parts.append(text)
+            group_len += 1 + len(text)
+        group_last_end = max(end, start)
+
+    flush()
+    return "\n".join(lines)
+
+
 def extract_claims(transcript_text: str, segments: list = None, max_duration_seconds: float = 0) -> list[dict]:
     """
     Use Claude to extract factual claims from a transcript.
@@ -71,18 +158,9 @@ def extract_claims(transcript_text: str, segments: list = None, max_duration_sec
 
     client = _get_anthropic_client()
 
-    # Build transcript with timestamps if segments available
+    # Build compacted transcript with timestamps if segments available
     if segments:
-        timestamped = []
-        for seg in segments:
-            start = seg.start
-            if not isinstance(start, (int, float)) or start < 0:
-                start = 0.0
-            start = min(start, 86400.0)
-            mins = int(start // 60)
-            secs = int(start % 60)
-            timestamped.append(f"[{mins:02d}:{secs:02d}] {seg.text}")
-        transcript_for_llm = "\n".join(timestamped)
+        transcript_for_llm = format_timestamped_transcript(segments) or transcript_text
     else:
         transcript_for_llm = transcript_text
 

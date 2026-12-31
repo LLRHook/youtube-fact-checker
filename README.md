@@ -36,16 +36,24 @@ Open [http://localhost:8000](http://localhost:8000) in your browser.
 ## How It Works
 
 1. You paste a YouTube URL (videos under 10 minutes)
-2. The app extracts the video's transcript using YouTube captions
-3. Claude (Haiku) identifies factual claims from the transcript
-4. Each claim is searched on the web via Brave Search
-5. Claude evaluates the evidence and assigns a truth percentage (0-100%)
+2. The app extracts the video's transcript using YouTube captions, removes consecutive duplicate auto-caption cues, and compacts short fragments into `[MM:SS]` utterance windows
+3. Claude (Haiku) identifies factual claims from the compacted transcript
+4. Canonical duplicate claims are grouped and identical search queries are coalesced in-flight before querying Brave Search (5 results per unique query)
+5. Each unique claim is evaluated independently in its own isolated Claude Haiku request against only its own search results, with retrieval and evaluation running under separate bounded concurrency caps so slow searches do not stall other claims
 6. Results are displayed with an overall accuracy score
+
+## Configuration & Rate Limits
+
+Optional environment variables (defaults in `backend/config.py`):
+
+- **`FACT_CHECK_CONCURRENCY`** (default `3`, range `1`–`10`): maximum concurrent Brave Search requests and maximum concurrent isolated Claude Haiku evaluations. Individual search or LLM failures return a neutral low-confidence `"unclear"` fallback without triggering extra retry fan-out; cancelling an in-flight run cancels unfinished search and evaluation tasks.
+- **`IP_DAILY_LIMIT`** (default `3`, range `1`–`100`): max non-failed videos per client IP per UTC day (`429` when exceeded).
+- **`DAILY_VIDEO_LIMIT`** (default `20`, range `1`–`1000`): site-wide daily immediate-processing cap; additional requests are queued and drained every **`QUEUE_INTERVAL_MINUTES`** (default `60`, range `1`–`1440`).
 
 ## Tech Stack
 
 - **Backend**: Python / FastAPI
-- **LLM**: Anthropic Claude Haiku
+- **LLM**: Anthropic Claude Haiku (`claude-haiku-4-5-20251001`)
 - **Search**: Brave Search API
 - **Frontend**: Vanilla HTML/CSS/JS
 - **Transcript**: youtube-transcript-api
@@ -53,6 +61,7 @@ Open [http://localhost:8000](http://localhost:8000) in your browser.
 ## Limitations
 
 - Only works with videos that have captions (auto-generated or manual)
+- **Timestamp compaction tradeoff:** Adjacent short auto-caption cues are merged into utterance lines (up to 10s / 240 chars, split on sentence endings or >2.5s pauses) to cut prompt bloat; on unpunctuated auto-captions, a mid-window claim may snap to the start of its <=10s window
 - Speaker identification is approximate (uses LLM filtering, not audio diarization)
 - Truth scores are AI estimates, not definitive verdicts
-- Rate-limited by API quotas (Brave: 2000/month free, Anthropic: pay-per-use)
+- Rate-limited by application caps (`IP_DAILY_LIMIT`, `DAILY_VIDEO_LIMIT`) and external API quotas (Brave: 2000/month free, Anthropic: pay-per-use)

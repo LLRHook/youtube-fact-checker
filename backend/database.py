@@ -396,6 +396,41 @@ async def get_claims_for_videos(video_ids: list[str]) -> dict[str, list[dict]]:
         return result
 
 
+async def get_claim_summaries_for_videos(video_ids: list[str]) -> dict[str, list[dict]]:
+    """Return lightweight scoring-only claim rows for listing endpoints.
+
+    Selects only (video_id, category, confidence, truth_percentage) ordered by
+    (video_id, claim_index) so callers reuse _calculate_public_score with exact
+    rounding parity to detail views, without reading claim text/reasoning or
+    querying claim_sources.
+    """
+    if not video_ids:
+        return {}
+
+    unique_ids = list(dict.fromkeys(video_ids))
+    placeholders = ",".join("?" for _ in unique_ids)
+    result: dict[str, list[dict]] = {vid: [] for vid in unique_ids}
+
+    async with _db() as db:
+        async with db.execute(
+            f"""SELECT video_id, category, confidence, truth_percentage
+                FROM claims
+                WHERE video_id IN ({placeholders})
+                ORDER BY video_id, claim_index""",
+            unique_ids,
+        ) as cursor:
+            for row in await cursor.fetchall():
+                vid = row["video_id"]
+                if vid in result:
+                    result[vid].append({
+                        "category": row["category"],
+                        "confidence": row["confidence"],
+                        "truth_percentage": row["truth_percentage"],
+                    })
+
+    return result
+
+
 # --- Public queries ---
 
 
