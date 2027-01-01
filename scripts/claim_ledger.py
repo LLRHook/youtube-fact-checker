@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from contextlib import closing
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -37,7 +38,7 @@ def ledger_query(video_ids: list[str]) -> tuple[str, tuple]:
     return query, (*ids, MAX_ROWS + 1)
 
 
-def _web_link(url: str | None) -> bool:
+def web_link(url: str | None) -> bool:
     if not url or "\\" in url or any(char.isspace() or not char.isprintable() for char in url):
         return False
     try:
@@ -46,6 +47,12 @@ def _web_link(url: str | None) -> bool:
                 and parts.username is None and parts.port != 0)
     except ValueError:
         return False
+
+
+def _number(value):
+    # JSON cannot represent non-finite legacy readings. A missing assessment
+    # must stay missing so that it cannot be mistaken for a zero.
+    return value if isinstance(value, (int, float)) and math.isfinite(value) else None
 
 
 def _flags(claim: dict) -> list[str]:
@@ -83,13 +90,13 @@ def build_ledger(rows) -> dict:
             videos[vid]["claim_count"] += 1
             claims[cid] = {
                 "video_id": vid, "claim_index": row["claim_index"], "text": row["text"],
-                "timestamp_seconds": row["timestamp_seconds"],
+                "timestamp_seconds": _number(row["timestamp_seconds"]),
                 "claim_created_at": row["claim_created_at"] or None,
-                "category": row["category"], "confidence": row["confidence"],
-                "truth_percentage": row["truth_percentage"], "sources": [], "omitted_links": 0,
+                "category": row["category"], "confidence": _number(row["confidence"]),
+                "truth_percentage": _number(row["truth_percentage"]), "sources": [], "omitted_links": 0,
             }
         if row["source_id"] is not None:
-            if _web_link(row["url"]):
+            if web_link(row["url"]):
                 claims[cid]["sources"].append({"title": row["source_title"], "url": row["url"]})
             else:
                 claims[cid]["omitted_links"] += 1
@@ -127,13 +134,35 @@ def export_ledger(database: Path, video_ids: list[str]) -> dict:
         return build_ledger(conn.execute(query, params))
 
 
+def comparison_page(ledger: dict) -> str:
+    """Bundle the same reader used by /compare without any remote assets."""
+    root = Path(__file__).resolve().parents[1] / "frontend"
+    html = (root / "compare.html").read_text(encoding="utf-8")
+    css = (root / "compare.css").read_text(encoding="utf-8")
+    js = (root / "compare.js").read_text(encoding="utf-8")
+    data = json.dumps(ledger, separators=(",", ":"), allow_nan=False).replace("<", r"\u003c")
+    return (
+        html.replace('<link rel="stylesheet" href="/compare.css">', f"<style>{css}</style>")
+        .replace('<script src="/compare.js"></script>', f"<script>{js}</script>")
+        .replace('<!--OFFLINE-->', '<meta http-equiv="Content-Security-Policy" '
+                 'content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'">')
+        .replace('<!--SAVED_RESULTS-->', data)
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--html", type=Path, help="Export a new, self-contained comparison page")
     parser.add_argument("database", type=Path, help="Existing SQLite file to open read-only")
     parser.add_argument("video_ids", nargs="+", help=f"1 to {MAX_VIDEOS} bare video IDs")
     args = parser.parse_args()
     try:
         ledger = export_ledger(args.database, args.video_ids)
+        if args.html:
+            result = comparison_page(ledger)
+            with args.html.open("x", encoding="utf-8") as destination:
+                destination.write(result)
+            return
         output = json.dumps(ledger, indent=2, ensure_ascii=False, allow_nan=False)
         sys.stdout.buffer.write((output + "\n").encode("utf-8"))
     except (OSError, sqlite3.Error, ValueError) as exc:

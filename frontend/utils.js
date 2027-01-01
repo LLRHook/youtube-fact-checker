@@ -42,14 +42,14 @@ function formatTimestamp(seconds) {
 }
 
 function getBadgeClass(score, category) {
-  if (category === 'opinion') return 'badge-gray';
+  if (category === 'opinion' || score == null) return 'badge-gray';
   if (score >= 75) return 'badge-green';
   if (score >= 50) return 'badge-yellow';
   return 'badge-red';
 }
 
 function getBorderClass(score, category) {
-  if (category === 'opinion') return 'border-gray';
+  if (category === 'opinion' || score == null) return 'border-gray';
   if (score >= 75) return 'border-green';
   if (score >= 50) return 'border-yellow';
   return 'border-red';
@@ -104,7 +104,7 @@ function buildBreakdownHtml(segments) {
 function renderBreakdownBar(claims) {
   const container = document.getElementById('breakdown-bar');
   if (!container) return;
-  const facts = claims.filter(c => c.category === 'fact' || c.category === 'unclear');
+  const facts = claims.filter(c => c.truth_percentage != null && (c.category === 'fact' || c.category === 'unclear'));
   const opinions = claims.filter(c => c.category === 'opinion');
   container.innerHTML = buildBreakdownHtml([
     { count: facts.filter(c => c.truth_percentage >= 75).length, label: 'true', color: 'green' },
@@ -166,7 +166,6 @@ function toggleClaim(btn) {
   const isExpanded = card.classList.contains('expanded');
   btn.innerHTML = isExpanded ? 'Hide details &#9652;' : 'Show details &#9662;';
   btn.setAttribute('aria-expanded', isExpanded);
-  card.setAttribute('aria-expanded', isExpanded);
 }
 
 function addCardClickListeners(containerId) {
@@ -180,14 +179,7 @@ function addCardClickListeners(containerId) {
     const toggle = card.querySelector('.claim-toggle');
     if (toggle) toggleClaim(toggle);
   });
-  container.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter' && e.key !== ' ') return;
-    const card = e.target.closest('.claim-card');
-    if (!card) return;
-    e.preventDefault();
-    const toggle = card.querySelector('.claim-toggle');
-    if (toggle) toggleClaim(toggle);
-  });
+  // Keep keyboard activation on the native toggle and links inside each card.
 }
 
 /* --- Filter Counts --- */
@@ -230,10 +222,12 @@ initBackToTop();
 /* --- Badge Helpers --- */
 
 function badgeText(score, category) {
+  if (score == null && category !== 'opinion') return 'Unscored';
   return category === 'opinion' ? 'Opinion' : `${verdictLabel(score)} · ${score}%`;
 }
 
 function badgeTitle(score, category) {
+  if (score == null && category !== 'opinion') return 'No assessment was saved';
   return category === 'opinion' ? 'This is an opinion, not a factual claim' : `Accuracy score: ${score}% — ${verdictLabel(score)}`;
 }
 
@@ -285,22 +279,22 @@ function buildClaimCardHtml(c, i, { videoId, seekable, sourcesLimit } = {}) {
   const sourcesHtml = buildSourcesHtml(c.sources, sourcesLimit);
 
   const videoIdSafe = escapeHtml(videoId);
-  const timestampLink = seekable
+  const timestampLink = c.timestamp_seconds == null ? '<span>Time unavailable</span>' : seekable
     ? `<a href="#" data-seek="${seekSeconds}">${ts}</a>`
     : videoId
       ? `<a href="https://youtube.com/watch?v=${videoIdSafe}&t=${seekSeconds}" target="_blank" rel="noopener noreferrer">${ts}</a>`
       : `<span>${ts}</span>`;
 
   return `
-    <div class="claim-card claim-enter ${borderClass}" tabindex="0" aria-expanded="false" style="animation-delay:${i * 60}ms">
+    <div class="claim-card claim-enter ${borderClass}" style="animation-delay:${Math.min(i, 5) * 32}ms">
       <div class="claim-header">
-        <span class="claim-text"><span class="claim-num">#${c._num || i + 1}</span> ${escapeHtml(c.text)}</span>
+        <span class="claim-text"><span class="claim-num">#${c._num || i + 1}</span> ${escapeHtml(c.text || 'Wording unavailable')}</span>
         <span class="claim-badge ${badgeClass}" title="${btTitle}">${bt}</span>
       </div>
       <div class="claim-meta">
         <span class="category-tag">${escapeHtml(c.category)}</span>
         ${timestampLink}
-        ${c.confidence ? `<span>Confidence: ${Math.round(c.confidence * 100)}%</span>` : ''}
+        ${c.confidence != null ? `<span>Confidence: ${Math.round(c.confidence * 100)}%</span>` : ''}
         ${sourceCountHtml(c.sources)}
       </div>
       <button class="claim-toggle" aria-expanded="false">Show details &#9662;</button>
@@ -326,7 +320,6 @@ function collapseAllCards(containerId) {
   const cards = document.querySelectorAll(`#${containerId} .claim-card.expanded`);
   cards.forEach(c => {
     c.classList.remove('expanded');
-    c.setAttribute('aria-expanded', 'false');
     const toggle = c.querySelector('.claim-toggle');
     if (toggle) {
       toggle.innerHTML = 'Show details &#9662;';
@@ -346,7 +339,6 @@ function toggleAllClaims(containerId) {
   const anyCollapsed = Array.from(cards).some(c => !c.classList.contains('expanded'));
   cards.forEach(c => {
     c.classList.toggle('expanded', anyCollapsed);
-    c.setAttribute('aria-expanded', anyCollapsed);
     const toggle = c.querySelector('.claim-toggle');
     if (toggle) {
       toggle.innerHTML = anyCollapsed ? 'Hide details &#9652;' : 'Show details &#9662;';

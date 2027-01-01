@@ -37,6 +37,28 @@ python -m backend.main
 
 Open [http://localhost:8000](http://localhost:8000) in your browser.
 
+## Compare saved wording and sources
+
+1. Open **Videos**, tick **Include in comparison** on up to 20 saved
+   analyses and choose **View evidence**. The selection travels across
+   pages and can be restored from the URL. Treat the link as a list of
+   selected video IDs.
+2. Search for the wording, a publisher or a channel. **Across videos**
+   finds the same wording in multiple videos. **Reused source links**
+   finds a URL cited in more than one occurrence, even across different
+   claim groups. A second link in the same occurrence counts once.
+3. Choose **Pin wording**, then select another group. Underlining shows
+   changes in the first stored wording on either side. This is a word
+   comparison. A reviewer decides whether meaning or context changed.
+   For passages over 200 tokens on either side, the reader shows the
+   originals without highlighting.
+4. Read the saved dates, timestamps, uncertainty flags and source titles.
+   **Export JSON** downloads the full selection, including hidden results.
+
+The page and `GET /api/compare?video=fable000001&video=fable000002` read
+completed work. They make no new model, transcript or search requests.
+The browser opens a source only when you follow its link.
+
 ## Compare stored claims offline
 
 From the project root, pass an existing local SQLite file and 1–20 bare video IDs.
@@ -46,7 +68,16 @@ The example uses fictional IDs. Replace them with IDs from your completed analys
 python -m scripts.claim_ledger data/factchecker.db -- fable000001 fable000002
 ```
 
-The command prints UTF-8 JSON to standard output. It uses Python's standard library,
+To take the same comparison reader offline, create a new HTML file.
+The file contains the selected saved assessments and source links. Keep it
+private when the originals are private. It requires no server or installed
+packages. The command refuses to overwrite an existing path.
+
+```bash
+python -m scripts.claim_ledger --html review.html data/factchecker.db -- fable000001 fable000002
+```
+
+Without `--html` the command prints UTF-8 JSON to standard output. It uses Python's standard library,
 opens the database read-only and never loads app settings, calls providers or opens
 links. One scoped query reads only completed videos in the selection, including
 those with zero claims. Missing and unfinished videos are omitted. Duplicate IDs

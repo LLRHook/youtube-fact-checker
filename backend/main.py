@@ -9,10 +9,11 @@ import html as html_module
 import json as json_module
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 from urllib.parse import quote as url_quote
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
@@ -43,6 +44,7 @@ from backend.services.claim_extractor import extract_claims, close_anthropic_cli
 from backend.services.fact_checker import fact_check_all_claims, close_anthropic_client as close_async_anthropic
 from backend.services.search_service import close_http_client
 from backend import database as db
+from scripts import claim_ledger
 
 logging.basicConfig(
     level=logging.INFO,
@@ -612,6 +614,8 @@ async def check_video(req: CheckRequest, background_tasks: BackgroundTasks, requ
 @app.get("/api/check/{task_id}")
 async def get_task_status(task_id: str):
     """Poll the status of a fact-check task."""
+    if settings.ARCHIVE_ONLY:
+        raise HTTPException(status_code=404, detail="Task polling is unavailable in the archive.")
     # Check in-memory first (in-flight tasks)
     if task_id in tasks:
         task = tasks[task_id]
@@ -699,6 +703,19 @@ def _calculate_public_score(claims: list[dict]) -> int:
     return 50  # No factual claims to score — return neutral
 
 
+@app.get("/api/compare")
+async def compare_saved(video: Annotated[list[str], Query()]):
+    """Read one bounded snapshot of completed claims without starting any checks."""
+    try:
+        query, params = claim_ledger.ledger_query(video)
+        async with db._db() as conn:
+            async with conn.execute(query, params) as cursor:
+                rows = await cursor.fetchall()
+        return JSONResponse(claim_ledger.build_ledger(rows))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
 @app.get("/api/videos")
 async def public_list_videos(page: int = 1, limit: int = 50):
     """List completed videos with pagination."""
@@ -732,8 +749,8 @@ async def public_get_video(video_id: str):
     """Public video detail."""
     if not _VIDEO_ID_PATTERN.match(video_id):
         raise HTTPException(status_code=404, detail="Video not found.")
-    video = await db.get_video(video_id)
-    if not video or video["status"] != "completed":
+    video = await db.get_public_video(video_id)
+    if not video:
         raise HTTPException(status_code=404, detail="Video not found.")
 
     claims = await db.get_claims_for_video(video_id)
@@ -741,15 +758,15 @@ async def public_get_video(video_id: str):
 
     public_claims = [
         PublicClaimDetail(
-            text=c["text"],
+            text=c["text"] or "",
             timestamp_seconds=c["timestamp_seconds"],
             truth_percentage=c["truth_percentage"],
             confidence=c["confidence"],
-            reasoning=c["reasoning"],
-            category=c["category"],
+            reasoning=c["reasoning"] or "",
+            category=c["category"] if c["category"] in ("fact", "opinion", "unclear") else ClaimCategory.UNCLEAR,
             sources=[
-                Source(title=s["title"], url=s["url"], snippet=s["snippet"])
-                for s in c.get("sources", [])
+                Source(title=s["title"] or "", url=s["url"], snippet=s["snippet"] or "")
+                for s in c.get("sources", []) if claim_ledger.web_link(s["url"])
             ],
         )
         for c in claims
@@ -877,6 +894,11 @@ async def serve_index():
     return HTMLResponse(html)
 
 
+@app.get("/compare")
+async def comparison_page():
+    return FileResponse(FRONTEND_DIR / "compare.html")
+
+
 @app.get("/videos")
 async def serve_videos_page():
     base = settings.BASE_URL
@@ -893,8 +915,8 @@ async def serve_video_page(video_id: str):
     if not _VIDEO_ID_PATTERN.match(video_id):
         return HTMLResponse(_inject_meta(_VIDEO_TEMPLATE, _video_fallback_meta(video_id)))
 
-    video = await db.get_video(video_id)
-    if not video or video["status"] != "completed":
+    video = await db.get_public_video(video_id)
+    if not video:
         return HTMLResponse(_inject_meta(_VIDEO_TEMPLATE, _video_fallback_meta(video_id)))
 
     base = settings.BASE_URL

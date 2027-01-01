@@ -215,6 +215,17 @@ async def update_video_results(
 _LIST_COLUMNS = "id, title, channel, youtube_url, duration_seconds, overall_truth_percentage, summary, status, created_at"
 
 
+async def get_public_video(video_id: str) -> dict | None:
+    """Read completed metadata without loading transcripts, queue data or addresses."""
+    async with _db() as db:
+        async with db.execute(
+            f"SELECT {_LIST_COLUMNS}, processing_time_seconds FROM videos "
+            "WHERE id = ? AND status = 'completed'", (video_id,)
+        ) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+
 async def list_videos(status: str | None = None, *, limit: int = 0, offset: int = 0) -> list[dict]:
     """List videos with optional status filter, newest first. Supports pagination.
 

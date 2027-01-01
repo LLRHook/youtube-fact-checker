@@ -183,3 +183,68 @@ async def test_local_command_read_only_and_dependency_free(init_test_db, monkeyp
     missing = path.with_name("absent.db")
     run = subprocess.run([*cmd, str(missing), FIRST], capture_output=True, text=True)
     assert run.returncode != 0 and not run.stdout and not missing.exists()
+
+
+async def test_web_comparison_matches_cli_and_respects_limits(client, capture_db_queries, monkeypatch):
+    await seed(FIRST, [{"text": "Harbour", "sources": [{"title": "Map", "url": SHARED}]}])
+    await seed(SECOND, [{"text": "HARBOUR", "sources": [{"title": "Old map", "url": SHARED}]}])
+    await seed("later000001", [{"text": "excluded draft"}], status="queued")
+    ids = [FIRST, SECOND, SECOND, "later000001"]
+    expected = await read_ledger(ids)
+    capture_db_queries.reset()
+    r = await client.get("/api/compare", params={"video": ids})
+    assert r.status_code == 200 and r.json() == expected
+    assert r.headers["cache-control"] == "no-store"
+    assert len(capture_db_queries.queries) == 1 and capture_db_queries.rows_fetched == 2
+    assert "excluded" not in r.text and "snippet" not in r.text
+    capture_db_queries.reset()
+    for params in ({},{"video":"bad"},{"video":[FIRST]*21}):
+        assert (await client.get("/api/compare",params=params)).status_code == 422
+    assert capture_db_queries.queries == []
+    monkeypatch.setattr(ledger,"MAX_ROWS",1)
+    r = await client.get("/api/compare",params={"video":ids})
+    assert r.status_code == 422 and "fewer videos" in r.text and "groups" not in r.text
+
+
+async def test_unknown_values_stay_unknown_in_detail_and_comparison(client, capture_db_queries):
+    await seed(FIRST, [{"text":None,"confidence":None,"truth_percentage":None,"category":None,
+                        "sources":[{"title":"no address","url":None}]}])
+    capture_db_queries.reset()
+    r = await client.get("/api/videos/"+FIRST)
+    assert r.status_code==200
+    [claim] = r.json()["claims"]
+    assert claim["confidence"] is None and claim["truth_percentage"] is None
+    assert not claim["sources"] and claim["category"]=="unclear"
+    assert (await client.get("/video/"+FIRST)).status_code==200
+    queries=[q.lower() for q in capture_db_queries.queries if "from videos" in q.lower()]
+    assert len(queries)==2 and all(
+        not any(field in query for field in ("select *", "transcript_text", "ip_address"))
+        for query in queries
+    )
+    r=await client.get("/api/compare",params={"video":FIRST})
+    [item]=r.json()["groups"][0]["occurrences"]
+    assert item["omitted_links"]==1 and "missing_text" in item["flags"]
+
+
+async def test_reader_static_assets_and_compression(client):
+    assert "Compare claims" in (await client.get("/compare")).text
+    for path in ("/compare.css","/compare.js","/pick.css"):
+        small=await client.get(path,headers={"Accept-Encoding":"gzip"})
+        raw=await client.get(path,headers={"Accept-Encoding":"identity"})
+        assert small.headers.get("content-encoding")=="gzip"
+        assert len(small.content)>small.num_bytes_downloaded and small.content==raw.content
+
+
+async def test_standalone_reader_is_literal_and_never_overwrites(init_test_db,tmp_path):
+    if db._DATABASE_URL:
+        pytest.skip("SQLite file entry point only")
+    await seed(FIRST,[{"text":"Map </script> & <b>Bay</b>","sources":[{"url":SHARED}]}])
+    output=tmp_path/"map.html"
+    cmd=[sys.executable,"-B","-S","-m","scripts.claim_ledger","--html",str(output),init_test_db,"--",FIRST]
+    subprocess.run(cmd,check=True,capture_output=True)
+    html=output.read_text(encoding="utf-8")
+    assert "<!--SAVED_RESULTS-->" not in html and r"\u003c/script>" in html
+    assert 'src="/compare.js"' not in html and 'href="/compare.css"' not in html
+    assert 'content="default-src' in html and "excluded" not in html
+    assert subprocess.run(cmd,capture_output=True).returncode!=0
+    assert output.read_text(encoding="utf-8")==html

@@ -90,6 +90,7 @@ async def test_archive_mode_never_starts_checks(client, init_test_db, monkeypatc
         assert (await client.get("/api/videos")).json()["items"] == []
         r = await client.post("/api/check", json={"youtube_url": f"https://youtu.be/{VIDEO}"})
         assert r.status_code == 403
+        assert (await client.get("/api/check/" + VIDEO)).status_code == 404
         assert (await db.get_video(VIDEO))["status"] == "queued"
         with pytest.raises((sqlite3.OperationalError, psycopg.errors.ReadOnlySqlTransaction)):
             await db.update_video_status(VIDEO, "processing")
