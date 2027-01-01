@@ -33,6 +33,33 @@ python -m backend.main
 
 Open [http://localhost:8000](http://localhost:8000) in your browser.
 
+## Compare stored claims offline
+
+From the project root, pass an existing local SQLite file and 1–20 bare video IDs.
+The example uses fictional IDs. Replace them with IDs from your completed analyses.
+
+```bash
+python -m scripts.claim_ledger data/factchecker.db -- fable000001 fable000002
+```
+
+The command prints UTF-8 JSON to standard output. It uses Python's standard library,
+opens the database read-only and never loads app settings, calls providers or opens
+links. One scoped query reads only completed videos in the selection, including
+those with zero claims. Missing and unfinished videos are omitted. Duplicate IDs
+count once. If the join exceeds 3,000 rows, select fewer videos to keep sources intact.
+
+Each group compares the full stored claim text after case folding and collapsing
+whitespace. Punctuation, numbers and negation still matter. Each occurrence keeps
+its exact text, video ID, timestamp, stored assessment and own source links.
+`repeated_source_urls` lists identical URLs found on multiple occurrences in that
+group. Repetition does not establish independent corroboration.
+
+When reading the export, check `flags` for unclear assessments, confidence at
+or below 0.5, missing text, incomplete scores or missing source links.
+`omitted_links` counts source rows without a usable HTTP(S) link. Creation dates
+refer to the stored video and claim records. Missing dates stay null. The database
+doesn't record source publication dates.
+
 ## How It Works
 
 1. You paste a YouTube URL (videos under 10 minutes)
