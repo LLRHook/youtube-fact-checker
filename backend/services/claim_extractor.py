@@ -193,11 +193,11 @@ Return ONLY a JSON array of claims. No other text."""
         return []
 
     # Validate and normalize
-    valid_categories = {"fact", "opinion", "unclear"}
+    valid_categories = ("fact", "opinion", "unclear")
     valid_claims = []
     dropped = 0
     for claim in claims:
-        if not isinstance(claim, dict) or "text" not in claim:
+        if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
             dropped += 1
             continue
         category = claim.get("category", "fact")

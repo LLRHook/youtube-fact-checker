@@ -1,6 +1,7 @@
 # YouTube Fact Checker
 
-Paste a YouTube URL and get AI-powered fact-checking of every claim the creator makes.
+Review extracted claims, their saved assessments and the sources cited for each one.
+Paste a YouTube link for a new analysis or [open a read-only archive](docs/hosting.md#serve-an-existing-archive) without provider keys.
 
 See [Hosting without Railway](docs/hosting.md) for Render Free deployment,
 durable Postgres storage, and importing an existing SQLite database.
@@ -8,6 +9,9 @@ durable Postgres storage, and importing an existing SQLite database.
 ## Quick Start
 
 ### 1. Install dependencies
+
+Use Python 3.11 or later. CI runs on 3.12. The test tools have a separate
+`requirements-dev.txt` file.
 
 ```bash
 pip install -r requirements.txt
@@ -91,4 +95,4 @@ Optional environment variables (defaults in `backend/config.py`):
 - **Timestamp compaction tradeoff:** Adjacent short auto-caption cues are merged into utterance lines (up to 10s / 240 chars, split on sentence endings or >2.5s pauses) to cut prompt bloat; on unpunctuated auto-captions, a mid-window claim may snap to the start of its <=10s window
 - Speaker identification is approximate (uses LLM filtering, not audio diarization)
 - Truth scores are AI estimates, not definitive verdicts
-- Rate-limited by application caps (`IP_DAILY_LIMIT`, `DAILY_VIDEO_LIMIT`) and external API quotas (Brave: 2000/month free, Anthropic: pay-per-use)
+- Rate-limited by application caps (`IP_DAILY_LIMIT`, `DAILY_VIDEO_LIMIT`) and external API quotas

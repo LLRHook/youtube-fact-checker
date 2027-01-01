@@ -12,9 +12,10 @@ from pathlib import Path
 from urllib.parse import quote as url_quote
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
 
 from backend.config import settings, validate_settings
@@ -68,18 +69,27 @@ _queue_task: asyncio.Task | None = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _queue_task
-    validate_settings()
-    await db.init_db()
-    _queue_task = asyncio.create_task(queue_processor())
-    yield
-    _queue_task.cancel()
-    try:
-        await _queue_task
-    except asyncio.CancelledError:
-        pass
-    await close_http_client()
-    await close_async_anthropic()
-    close_sync_anthropic()
+    async with db.storage():
+        if settings.ARCHIVE_ONLY:
+            # Verify this is an existing database. Never migrate or start the queue.
+            await db.count_videos(status="completed")
+            yield
+            return
+        validate_settings()
+        await db.init_db()
+        _queue_task = asyncio.create_task(queue_processor())
+        try:
+            yield
+        finally:
+            _queue_task.cancel()
+            try:
+                await _queue_task
+            except asyncio.CancelledError:
+                pass
+            _queue_task = None
+            await close_http_client()
+            await close_async_anthropic()
+            close_sync_anthropic()
 
 
 app = FastAPI(title="YouTube Fact Checker", version="1.0.0", lifespan=lifespan)
@@ -123,6 +133,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
+app.add_middleware(GZipMiddleware, minimum_size=1400, compresslevel=4)
 app.add_middleware(SecurityHeadersMiddleware)
 
 
@@ -153,9 +164,9 @@ async def process_video(task_id: str, video_id: str, youtube_url: str):
             summary = "No verifiable factual claims found in this video."
             processing_time = round(elapsed, 1)
 
-            await db.delete_claims_for_video(video_id)
             await db.update_video_results(
                 video_id,
+                claims_list=[],
                 title=transcript.title,
                 channel=transcript.channel,
                 duration_seconds=transcript.duration_seconds,
@@ -227,10 +238,9 @@ async def process_video(task_id: str, video_id: str, youtube_url: str):
 
         # Persist to DB before marking task completed so a DB failure
         # doesn't leave the frontend with phantom results.
-        await db.delete_claims_for_video(video_id)
-        await db.create_claims(video_id, checked_claims)
         await db.update_video_results(
             video_id,
+            claims_list=checked_claims,
             title=transcript.title,
             channel=transcript.channel,
             duration_seconds=transcript.duration_seconds,
@@ -515,6 +525,8 @@ def _channel_jsonld(name: str, count: int, avg_score: float, canonical: str) -> 
 @app.post("/api/check")
 async def check_video(req: CheckRequest, background_tasks: BackgroundTasks, request: Request):
     """Submit a YouTube video for fact-checking."""
+    if settings.ARCHIVE_ONLY:
+        raise HTTPException(status_code=403, detail="This archive only displays saved results.")
     if not is_valid_youtube_url(req.youtube_url):
         raise HTTPException(status_code=400, detail="Invalid YouTube URL.")
 
@@ -858,6 +870,8 @@ async def sitemap():
 
 @app.get("/")
 async def serve_index():
+    if settings.ARCHIVE_ONLY:
+        return RedirectResponse("/videos")
     base = settings.BASE_URL
     html = _INDEX_TEMPLATE.replace("__CANONICAL_URL__", base)
     return HTMLResponse(html)
@@ -867,6 +881,10 @@ async def serve_index():
 async def serve_videos_page():
     base = settings.BASE_URL
     html = _VIDEOS_TEMPLATE.replace("__CANONICAL_URL__", f"{base}/videos")
+    if settings.ARCHIVE_ONLY:
+        html = html.replace("Recent Fact Checks", "Saved Fact Checks").replace(
+            '<a href="/">Home</a>', '<span>Read-only archive</span>'
+        ).replace('<a href="/">Check one now!</a>', "")
     return HTMLResponse(html)
 
 

@@ -274,7 +274,8 @@ class TestClaimsCrud:
                 return FakePgCursor()
 
         @asynccontextmanager
-        async def fake_pg_connect(url):
+        async def fake_pg_connect(url, connections=None, *, read_only=False):
+            assert connections is None and not read_only
             yield postgres.Connection(FakePgConn())
 
         monkeypatch.setattr(db, "_DATABASE_URL", "postgresql://offline-contract-test/db")

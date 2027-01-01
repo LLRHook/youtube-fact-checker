@@ -12,6 +12,24 @@ logger = logging.getLogger(__name__)
 
 _DB_PATH = settings.DATABASE_PATH
 _DATABASE_URL = settings.DATABASE_URL
+_pool = None
+
+
+@asynccontextmanager
+async def storage():
+    """Scope hosted connections to the ASGI app. CLI scripts need no pool."""
+    global _pool
+    if not _DATABASE_URL or settings.POSTGRES_POOL_SIZE == 0:
+        yield
+        return
+
+    from backend.postgres import pool
+    async with pool(_DATABASE_URL, settings.POSTGRES_POOL_SIZE) as connections:
+        _pool = connections
+        try:
+            yield
+        finally:
+            _pool = None
 
 
 @asynccontextmanager
@@ -19,18 +37,23 @@ async def _db():
     """Async context manager for DB connections with WAL and FK enabled."""
     if _DATABASE_URL:
         from backend.postgres import connect
-        async with connect(_DATABASE_URL) as connection:
+        async with connect(_DATABASE_URL, _pool, read_only=settings.ARCHIVE_ONLY) as connection:
             yield connection
         return
     try:
-        db = await aiosqlite.connect(_DB_PATH, timeout=10.0)
+        if settings.ARCHIVE_ONLY:
+            uri = Path(_DB_PATH).resolve().as_uri() + "?mode=ro"
+            db = await aiosqlite.connect(uri, uri=True, timeout=10.0)
+        else:
+            db = await aiosqlite.connect(_DB_PATH, timeout=10.0)
     except Exception:
         logger.exception("Failed to connect to database at %s", _DB_PATH)
         raise
     db.row_factory = aiosqlite.Row
-    await db.execute("PRAGMA journal_mode=WAL")
-    await db.execute("PRAGMA foreign_keys=ON")
     try:
+        if not settings.ARCHIVE_ONLY:
+            await db.execute("PRAGMA journal_mode=WAL")
+            await db.execute("PRAGMA foreign_keys=ON")
         yield db
     finally:
         await db.close()
@@ -157,8 +180,13 @@ async def update_video_results(
     overall_truth_percentage: int,
     summary: str,
     processing_time_seconds: float,
+    claims_list: list[dict] | None = None,
 ):
-    """Write final results to a completed video row."""
+    """Commit the completed snapshot together. An empty list clears old claims.
+
+    Updating the parent first serializes retries for that video. Callers that
+    only update metadata can omit claims_list to preserve the existing detail.
+    """
     async with _db() as db:
         try:
             await db.execute(
@@ -175,6 +203,9 @@ async def update_video_results(
                     video_id,
                 ),
             )
+            if claims_list is not None:
+                await _delete_claims(db, video_id)
+                await _insert_claims(db, video_id, claims_list)
             await db.commit()
         except Exception:
             await db.rollback()
@@ -265,50 +296,73 @@ async def get_stale_processing_videos(stale_minutes: int = 10, limit: int = 5) -
 # --- Claims ---
 
 
+async def _delete_claims(db, video_id: str):
+    await db.execute(
+        "DELETE FROM claim_sources WHERE claim_id IN (SELECT id FROM claims WHERE video_id = ?)",
+        (video_id,),
+    )
+    await db.execute("DELETE FROM claims WHERE video_id = ?", (video_id,))
+
+
 async def delete_claims_for_video(video_id: str):
-    """Delete all claims and their sources for a video (used before re-inserting on retry)."""
+    """Delete all claims and their sources for a video."""
     async with _db() as db:
         try:
-            await db.execute(
-                "DELETE FROM claim_sources WHERE claim_id IN (SELECT id FROM claims WHERE video_id = ?)",
-                (video_id,),
-            )
-            await db.execute("DELETE FROM claims WHERE video_id = ?", (video_id,))
+            await _delete_claims(db, video_id)
             await db.commit()
         except Exception:
             await db.rollback()
             raise
 
 
+async def _insert_claims(db, video_id: str, claims_list: list[dict]):
+    # Batches stay under the 999-parameter limit of older SQLite builds.
+    # Map IDs by claim_index. RETURNING does not guarantee row order.
+    insert = """INSERT INTO claims (
+        video_id, claim_index, text, timestamp_seconds,
+        truth_percentage, confidence, reasoning, category
+    ) VALUES """
+    placeholders = "(?, ?, ?, ?, ?, ?, ?, ?)"
+    for start in range(0, len(claims_list), 100):
+        batch = claims_list[start:start + 100]
+        indexed = list(enumerate(batch, start + 1))
+        rows = [
+            (video_id, idx, c.get("text", ""), c.get("timestamp_seconds", 0),
+             c.get("truth_percentage", 50), c.get("confidence", 0.5),
+             c.get("reasoning", ""), c.get("category", "fact"))
+            for idx, c in indexed
+        ]
+        if _DATABASE_URL or sqlite3.sqlite_version_info >= (3, 35, 0):
+            sql = insert + ", ".join([placeholders] * len(rows)) + " RETURNING id, claim_index"
+            params = [value for row in rows for value in row]
+            async with db.execute(sql, params) as cursor:
+                ids = {r["claim_index"]: r["id"] for r in await cursor.fetchall()}
+        else:
+            ids = {}
+            for row in rows:
+                cursor = await db.execute(insert + placeholders, row)
+                ids[row[1]] = cursor.lastrowid
+
+        sources = [
+            (ids[idx], s.get("title", ""), s.get("url", ""), s.get("snippet", ""))
+            for idx, claim in indexed for s in claim.get("sources", [])
+        ]
+        for pos in range(0, len(sources), 200):
+            chunk = sources[pos:pos + 200]
+            await db.execute(
+                "INSERT INTO claim_sources (claim_id, title, url, snippet) VALUES "
+                + ", ".join(["(?, ?, ?, ?)"] * len(chunk)),
+                [value for row in chunk for value in row],
+            )
+
+
 async def create_claims(video_id: str, claims_list: list[dict]):
-    """Bulk-insert claims and their sources for a video."""
+    """Append claims and sources for a video, keeping each source with its claim."""
+    if not claims_list:
+        return
     async with _db() as db:
         try:
-            for i, c in enumerate(claims_list):
-                cursor = await db.execute(
-                    """INSERT INTO claims
-                        (video_id, claim_index, text, timestamp_seconds,
-                         truth_percentage, confidence, reasoning, category)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        video_id,
-                        i + 1,
-                        c.get("text", ""),
-                        c.get("timestamp_seconds", 0),
-                        c.get("truth_percentage", 50),
-                        c.get("confidence", 0.5),
-                        c.get("reasoning", ""),
-                        c.get("category", "fact"),
-                    ),
-                )
-                claim_id = cursor.lastrowid
-
-                for src in c.get("sources", []):
-                    await db.execute(
-                        "INSERT INTO claim_sources (claim_id, title, url, snippet) VALUES (?, ?, ?, ?)",
-                        (claim_id, src.get("title", ""), src.get("url", ""), src.get("snippet", "")),
-                    )
-
+            await _insert_claims(db, video_id, claims_list)
             await db.commit()
         except Exception:
             await db.rollback()
@@ -338,7 +392,7 @@ async def get_claims_for_video(video_id: str) -> list[dict]:
         claim_ids = list(claims_by_id.keys())
         placeholders = ",".join("?" for _ in claim_ids)
         async with db.execute(
-            f"SELECT * FROM claim_sources WHERE claim_id IN ({placeholders})",
+            f"SELECT * FROM claim_sources WHERE claim_id IN ({placeholders}) ORDER BY id",
             claim_ids,
         ) as src_cursor:
             for src_row in await src_cursor.fetchall():

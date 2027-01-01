@@ -45,10 +45,32 @@ make model inference free. Use `FACT_CHECK_CONCURRENCY` (default `3`),
 `DAILY_VIDEO_LIMIT` (default `20`), and `IP_DAILY_LIMIT` (default `3`) to tune
 concurrent provider load and protect free-tier Brave Search quotas.
 
+## Serve an existing archive
+
+Set `ARCHIVE_ONLY=true` and point `DATABASE_PATH` to an existing SQLite
+file, or set `DATABASE_URL` for PostgreSQL. Start
+`python -m uvicorn backend.main:app --host 127.0.0.1`.
+The app opens at the saved video listing. It skips migrations and provider
+keys, keeps the work queue stopped and rejects new submissions. Both database
+adapters request read-only access. Missing tables cause startup to fail.
+Video thumbnails and playback may still contact YouTube in the browser.
+
+Keep the app on loopback for private archives. Completed results are public
+to anyone who can reach the server. In the container, the app runs as UID
+10001. That account must be able to read the database and any journal files.
+Allow it to write the data directory only when running checks.
+
+For PostgreSQL, each API process may use up to `POSTGRES_POOL_SIZE`
+connections, four by default. Set it to zero to use dedicated connections.
+Size the combined limit across processes to fit the database plan. A saved
+result replaces the metadata, claims and sources in a single transaction.
+A retry cannot publish a mixture of old and new source rows.
+
 ## Verify locally
 
 ```sh
-pytest tests/unit tests/services tests/integration
+python -m pip install -r requirements-dev.txt
+python -m pytest tests/unit tests/services tests/integration
 TEST_DATABASE_URL=postgresql://... pytest tests/integration
 ```
 
