@@ -3,6 +3,7 @@
 import os
 import tempfile
 import asyncio
+from contextlib import asynccontextmanager
 
 import pytest
 import pytest_asyncio
@@ -97,3 +98,83 @@ async def seed_video(init_test_db):
     ]
     await db.create_claims(video_id, claims)
     return video_id
+
+
+@pytest.fixture()
+def capture_db_queries(monkeypatch):
+    """Wrap db._db() to record executed SQL queries and fetched row counts on SQLite or Postgres."""
+
+    class QueryRecorder:
+        def __init__(self):
+            self.queries: list[str] = []
+            self.rows_fetched: int = 0
+
+        def reset(self):
+            self.queries.clear()
+            self.rows_fetched = 0
+
+    recorder = QueryRecorder()
+    orig_db = db._db
+
+    class _RecordingCursor:
+        def __init__(self, inner):
+            self._inner = inner
+
+        @property
+        def lastrowid(self):
+            return self._inner.lastrowid
+
+        async def fetchone(self):
+            row = await self._inner.fetchone()
+            if row is not None:
+                recorder.rows_fetched += 1
+            return row
+
+        async def fetchall(self):
+            rows = await self._inner.fetchall()
+            recorder.rows_fetched += len(rows)
+            return rows
+
+    class _RecordingQuery:
+        def __init__(self, conn, query, params):
+            self._conn = conn
+            self._query = query
+            self._params = params
+            self._ctx = None
+
+        async def __aenter__(self):
+            recorder.queries.append(" ".join(self._query.split()))
+            self._ctx = self._conn.execute(self._query, self._params)
+            cursor = await self._ctx.__aenter__()
+            return _RecordingCursor(cursor)
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return await self._ctx.__aexit__(exc_type, exc, tb)
+
+        def __await__(self):
+            recorder.queries.append(" ".join(self._query.split()))
+            return self._conn.execute(self._query, self._params).__await__()
+
+    class _RecordingConnection:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, query, parameters=()):
+            return _RecordingQuery(self._inner, query, parameters)
+
+        async def executescript(self, script):
+            return await self._inner.executescript(script)
+
+        async def commit(self):
+            return await self._inner.commit()
+
+        async def rollback(self):
+            return await self._inner.rollback()
+
+    @asynccontextmanager
+    async def wrapped_db():
+        async with orig_db() as conn:
+            yield _RecordingConnection(conn)
+
+    monkeypatch.setattr(db, "_db", wrapped_db)
+    return recorder

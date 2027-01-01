@@ -140,6 +140,164 @@ class TestClaimsCrud:
         assert "bat1234567a" in batch
         assert len(batch["bat1234567a"]) == 1
 
+    async def test_claim_summaries_match_full_claims_and_avoid_overfetch(
+        self, init_test_db, capture_db_queries
+    ):
+        from backend.main import _calculate_public_score
+
+        await db.create_video("sum1234567a", "https://youtube.com/watch?v=sum1234567a")
+        await db.create_video("sum1234567b", "https://youtube.com/watch?v=sum1234567b")
+        await db.create_video("sum1234567c", "https://youtube.com/watch?v=sum1234567c")
+
+        await db.create_claims("sum1234567a", [
+            {"text": "Fact 1", "truth_percentage": 90, "confidence": 0.9, "reasoning": "Long body 1",
+             "category": "fact", "sources": [{"title": "S1", "url": "https://s1.example", "snippet": "sn1"}]},
+            {"text": "Opinion 1", "truth_percentage": 10, "confidence": 0.8, "reasoning": "Long body 2",
+             "category": "opinion", "sources": [{"title": "S2", "url": "https://s2.example", "snippet": "sn2"}]},
+            {"text": "Fact 2", "truth_percentage": 40, "confidence": 0.3, "reasoning": "Long body 3",
+             "category": "fact", "sources": []},
+        ])
+        await db.create_claims("sum1234567b", [
+            {"text": "Zero conf fact", "truth_percentage": 100, "confidence": 0.0, "reasoning": "Body",
+             "category": "fact", "sources": [{"title": "S3", "url": "https://s3.example", "snippet": "sn3"}]},
+            {"text": "Unclear", "truth_percentage": 20, "confidence": 0.5, "reasoning": "Body",
+             "category": "unclear", "sources": []},
+        ])
+        # sum1234567c intentionally has 0 claims
+
+        video_ids = ["sum1234567a", "sum1234567b", "sum1234567c"]
+        full_claims = await db.get_claims_for_videos(video_ids)
+
+        capture_db_queries.reset()
+        summaries = await db.get_claim_summaries_for_videos(video_ids)
+
+        assert len(capture_db_queries.queries) == 1
+        sql_lower = capture_db_queries.queries[0].lower()
+        assert "claim_sources" not in sql_lower
+        assert "select *" not in sql_lower
+        assert "reasoning" not in sql_lower
+        assert "text" not in sql_lower
+        assert "order by video_id, claim_index" in sql_lower
+        assert capture_db_queries.rows_fetched == 5  # 3 + 2 scoring rows, zero sources
+
+        for vid in video_ids:
+            assert len(summaries[vid]) == len(full_claims[vid])
+            assert _calculate_public_score(summaries[vid]) == _calculate_public_score(full_claims[vid])
+
+    async def test_claim_summaries_exact_rounding_parity_and_null_edges(self, init_test_db):
+        """List and detail scoring agree on .5 rounding boundaries and handle NULL/case edge rows."""
+        import random
+        from backend.main import _calculate_public_score
+
+        rng = random.Random(20261231)
+        video_ids = [f"rnd{i:08d}" for i in range(200)]
+        async with db._db() as conn:
+            for vid in video_ids:
+                await conn.execute(
+                    "INSERT INTO videos (id, youtube_url, status) VALUES (?, ?, 'completed')",
+                    (vid, f"https://youtube.com/watch?v={vid}"),
+                )
+                count = rng.randint(0, 25)
+                for idx in range(count):
+                    await conn.execute(
+                        "INSERT INTO claims (video_id, claim_index, text, truth_percentage, confidence, category) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            vid,
+                            idx + 1,
+                            "claim",
+                            rng.choice(range(0, 101, 5)),
+                            rng.choice([0.0, 0.3, 0.5, 0.6, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.0]),
+                            rng.choices(["fact", "opinion", "unclear"], [8, 1, 1])[0],
+                        ),
+                    )
+            # Edge rows: NULL truth, NULL confidence, NULL category, uppercase category
+            for idx, (truth, conf, cat) in enumerate([
+                (None, 0.5, "fact"),
+                (80, None, "fact"),
+                (10, 0.9, None),
+                (10, 0.9, "FACT"),
+            ]):
+                evid = f"edg{idx:08d}"
+                video_ids.append(evid)
+                await conn.execute(
+                    "INSERT INTO videos (id, youtube_url, status) VALUES (?, ?, 'completed')",
+                    (evid, f"https://youtube.com/watch?v={evid}"),
+                )
+                await conn.execute(
+                    "INSERT INTO claims (video_id, claim_index, text, truth_percentage, confidence, category) "
+                    "VALUES (?, 1, 'edge', ?, ?, ?)",
+                    (evid, truth, conf, cat),
+                )
+            await conn.commit()
+
+        full_claims = await db.get_claims_for_videos(video_ids)
+        summaries = await db.get_claim_summaries_for_videos(video_ids)
+        for vid in video_ids:
+            assert len(summaries[vid]) == len(full_claims[vid])
+            assert _calculate_public_score(summaries[vid]) == _calculate_public_score(full_claims[vid])
+
+    async def test_claim_summaries_empty_and_duplicate_ids(self, init_test_db):
+        assert await db.get_claim_summaries_for_videos([]) == {}
+        await db.create_video("dup1234567a", "https://youtube.com/watch?v=dup1234567a")
+        await db.create_claims("dup1234567a", [
+            {"text": "Fact", "truth_percentage": 80, "confidence": 1.0, "category": "fact", "sources": []},
+        ])
+        summaries = await db.get_claim_summaries_for_videos(["dup1234567a", "dup1234567a"])
+        assert list(summaries.keys()) == ["dup1234567a"]
+        assert len(summaries["dup1234567a"]) == 1
+
+    async def test_postgres_adapter_translates_claim_summary_query(self, monkeypatch):
+        """Offline Postgres adapter contract proving SQL translation without source/body over-fetch."""
+        from contextlib import asynccontextmanager
+        from backend import postgres
+
+        executed = []
+
+        class FakePgCursor:
+            async def fetchall(self):
+                return [
+                    {
+                        "video_id": "pgvid123456",
+                        "category": "fact",
+                        "confidence": 0.9,
+                        "truth_percentage": 85,
+                    }
+                ]
+
+            async def close(self):
+                pass
+
+        class FakePgConn:
+            async def execute(self, query, params=None):
+                executed.append((query, params))
+                return FakePgCursor()
+
+        @asynccontextmanager
+        async def fake_pg_connect(url, connections=None, *, read_only=False):
+            assert connections is None and not read_only
+            yield postgres.Connection(FakePgConn())
+
+        monkeypatch.setattr(db, "_DATABASE_URL", "postgresql://offline-contract-test/db")
+        monkeypatch.setattr(postgres, "connect", fake_pg_connect)
+
+        summaries = await db.get_claim_summaries_for_videos(["pgvid123456", "pgempty1234"])
+        assert len(executed) == 1
+        sql_text, params = executed[0]
+        sql_lower = sql_text.lower()
+        assert "?" not in sql_text
+        assert "%s,%s" in sql_text.replace(" ", "")
+        assert "order by video_id, claim_index" in sql_lower
+        assert "claim_sources" not in sql_lower
+        assert "select *" not in sql_lower
+        assert "reasoning" not in sql_lower
+        assert "text" not in sql_lower
+        assert params == ["pgvid123456", "pgempty1234"]
+        assert summaries["pgvid123456"] == [
+            {"category": "fact", "confidence": 0.9, "truth_percentage": 85}
+        ]
+        assert summaries["pgempty1234"] == []
+
 
 @pytest.mark.asyncio
 class TestChannels:

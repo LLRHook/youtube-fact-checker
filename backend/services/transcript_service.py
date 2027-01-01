@@ -115,9 +115,10 @@ def extract_transcript(youtube_url: str, max_duration_seconds: int = 600) -> Tra
     # Build segments and full text
     segments = []
     text_parts = []
+    prev_normalized = ""
     for entry in transcript_list:
         try:
-            text = str(entry.text).strip()
+            text = " ".join(str(entry.text).split())
             start = float(entry.start)
             dur = float(entry.duration)
         except (TypeError, ValueError, AttributeError) as e:
@@ -126,6 +127,11 @@ def extract_transcript(youtube_url: str, max_duration_seconds: int = 600) -> Tra
         # Skip empty or music/sound effect markers
         if not text or (text.startswith("[") and text.endswith("]")):
             continue
+        # Drop exact consecutive duplicate caption cues (common in auto-captions)
+        normalized = text.casefold()
+        if normalized == prev_normalized:
+            continue
+        prev_normalized = normalized
         segments.append(
             TranscriptSegment(
                 text=text,

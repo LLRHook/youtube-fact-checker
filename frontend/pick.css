@@ -1,0 +1,28 @@
+/* Never nest the checkbox in the navigation link. */
+#comparison,#comparison>div,.pick-video{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+#comparison{justify-content:space-between;position:sticky;top:0;z-index:3;border-block:1px solid var(--border);background:var(--bg);padding:.75rem 0;margin-bottom:1rem}
+#comparison [hidden]{display:none}
+#picked-count{font-size:.9rem}
+#compare-open,#clear-picks{display:inline-flex;align-items:center;min-height:44px;padding:8px 14px;border:1px solid var(--border);font-size:15px;border-radius:8px;cursor:pointer;background:var(--surface);color:var(--text)}
+#compare-open{background:#5648c4;border-color:#5648c4;color:white;text-decoration:none;font-weight:600}
+#compare-open:hover{text-decoration:underline}
+#comparison+*{margin-top:0}
+#video-grid,.skel-grid{grid-template-columns:repeat(auto-fill,minmax(min(100%,280px),1fr))}
+.pickable{display:flex;flex-direction:column;min-width:0}
+.pickable .video-card{flex:1;overflow-wrap:anywhere}
+.pick-video{min-height:44px;cursor:pointer;font-size:.95rem;padding:.35rem}
+.pick-video input{accent-color:#6251c5;height:20px;width:20px;cursor:pointer}
+.pickable:has(:checked) .video-card{outline:2px solid var(--accent)}
+.pickable:has(:disabled) .pick-video{cursor:default;opacity:.7}
+.pickable :focus-visible,#comparison :focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+.toolbar>*{min-width:0}
+.nav-links{flex-wrap:wrap;align-items:center}
+@media(max-width:540px){
+  .page-container{padding-inline:14px}
+  .toolbar{flex-wrap:wrap}
+  .toolbar>*{flex-basis:100%}
+  #comparison{gap:7px}
+  #comparison>div{gap:7px}
+  #comparison strong{font-size:15px}
+  #comparison>div:has(#compare-open[hidden]){display:none}
+}

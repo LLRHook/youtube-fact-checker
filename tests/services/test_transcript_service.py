@@ -108,3 +108,21 @@ class TestExtractTranscript:
         mock_info.return_value = _mock_video_info(duration=0)
         with pytest.raises(TranscriptError, match="duration"):
             extract_transcript("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    @patch("backend.services.transcript_service.YouTubeTranscriptApi")
+    @patch("backend.services.transcript_service.get_video_info")
+    def test_normalizes_whitespace_and_deduplicates_consecutive_cues(self, mock_info, mock_ytt_cls):
+        mock_info.return_value = _mock_video_info()
+        entries = _mock_transcript_entries([
+            ("  Hello\n   world  ", 0.0, 2.0),
+            ("hello world", 2.0, 1.0),  # consecutive rolling duplicate (case-insensitive)
+            ("Second\tline", 3.0, 2.0),
+            ("Hello world", 6.0, 2.0),  # non-consecutive repetition must be preserved
+        ])
+        api_instance = MagicMock()
+        mock_ytt_cls.return_value = api_instance
+        api_instance.fetch.return_value = entries
+
+        result = extract_transcript("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        assert [s.text for s in result.segments] == ["Hello world", "Second line", "Hello world"]
+        assert result.full_text == "Hello world Second line Hello world"

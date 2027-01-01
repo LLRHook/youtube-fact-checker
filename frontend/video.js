@@ -39,6 +39,11 @@ async function loadVideo(videoId) {
     }
     const video = await resp.json();
     renderVideo(video);
+    const comparison = document.getElementById('compare-current');
+    if (comparison) {
+      comparison.href = '/compare?video=' + encodeURIComponent(videoId);
+      comparison.hidden = false;
+    }
     const claimCount = (video.claims || []).length;
     document.title = `${video.title} (${claimCount} claim${claimCount !== 1 ? 's' : ''}) — YouTube Fact Checker`;
     setMeta('meta[property="og:title"]', `${video.title} — YouTube Fact Checker`);

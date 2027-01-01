@@ -2,7 +2,9 @@
 
 import pytest
 from unittest.mock import patch, MagicMock
-from backend.services.claim_extractor import extract_claims
+from backend.config import settings
+from backend.services.claim_extractor import extract_claims, format_timestamped_transcript
+from backend.services.transcript_service import TranscriptSegment
 
 
 def _make_llm_response(text: str):
@@ -138,3 +140,61 @@ class TestExtractClaims:
         call_args = client.messages.create.call_args
         user_msg = call_args.kwargs["messages"][0]["content"]
         assert "[01:05]" in user_msg
+
+    @patch("backend.services.claim_extractor._get_anthropic_client")
+    def test_segments_compacted_and_model_preserved(self, mock_get_client):
+        """Short consecutive caption cues compact into fewer timestamped lines without changing model ID."""
+        client = MagicMock()
+        mock_get_client.return_value = client
+        client.messages.create.return_value = _make_llm_response("[]")
+
+        segments = [
+            TranscriptSegment("The Great Wall", 10.0, 2.0),
+            TranscriptSegment("of China is", 12.0, 2.0),
+            TranscriptSegment("visible from space.", 14.0, 2.0),
+            TranscriptSegment("Water boils at", 17.0, 2.0),
+            TranscriptSegment("100 degrees Celsius.", 19.0, 2.0),
+        ]
+        extract_claims("fallback", segments=segments)
+
+        call_args = client.messages.create.call_args
+        assert call_args.kwargs["model"] == settings.CLAUDE_MODEL
+        user_msg = call_args.kwargs["messages"][0]["content"]
+        assert "[00:10] The Great Wall of China is visible from space." in user_msg
+        assert "[00:17] Water boils at 100 degrees Celsius." in user_msg
+        assert "[00:12]" not in user_msg
+        assert "[00:19]" not in user_msg
+
+
+class TestFormatTimestampedTranscript:
+    def test_compacts_fragments_and_flushes_on_boundaries(self):
+        segments = [
+            TranscriptSegment("First\npart", 0.0, 2.0),
+            TranscriptSegment("first part", 2.0, 1.0),  # consecutive duplicate dropped
+            TranscriptSegment("ends here.", 3.0, 2.0),  # sentence boundary triggers flush
+            TranscriptSegment("Next sentence", 5.0, 2.0),
+            TranscriptSegment("after pause", 12.0, 2.0),  # gap > 2.5s triggers flush
+            TranscriptSegment("wrapped backwards", 4.0, 1.0),  # backwards jump triggers flush
+        ]
+        formatted = format_timestamped_transcript(segments)
+        lines = formatted.splitlines()
+        assert lines == [
+            "[00:00] First part ends here.",
+            "[00:05] Next sentence",
+            "[00:12] after pause",
+            "[00:04] wrapped backwards",
+        ]
+
+    def test_flushes_on_window_and_char_limit(self):
+        segments = [
+            TranscriptSegment("alpha beta gamma", 0.0, 2.0),
+            TranscriptSegment("delta epsilon zeta", 11.5, 2.0),  # span > 10s
+            TranscriptSegment("x" * 180, 13.5, 1.0),
+            TranscriptSegment("y" * 100, 14.5, 1.0),  # exceeds max_chars=240
+        ]
+        formatted = format_timestamped_transcript(segments)
+        lines = formatted.splitlines()
+        assert len(lines) == 3
+        assert lines[0].startswith("[00:00] alpha beta gamma")
+        assert lines[1].startswith("[00:11] delta epsilon zeta")
+        assert lines[2].startswith("[00:14] " + "y" * 100)

@@ -45,3 +45,56 @@ class TestChannelsEndpoint:
         # but either 400 (validation) or 404 (no videos) is acceptable
         resp = await client.get("/api/channels/..%2F..%2Fetc%2Fpasswd")
         assert resp.status_code in (400, 404)
+
+    async def test_channel_detail_avoids_source_and_body_overfetch(
+        self, client, init_test_db, capture_db_queries
+    ):
+        for i, (truth, has_claims) in enumerate([(80, True), (100, True), (50, False)]):
+            vid = f"chv{i:08d}"
+            await db.create_video(vid, f"https://youtube.com/watch?v={vid}")
+            await db.update_video_results(
+                vid, title=f"Channel Video {i}", channel="FastChannel",
+                duration_seconds=120, transcript_text="Transcript",
+                overall_truth_percentage=truth, summary="Summary", processing_time_seconds=1.5,
+            )
+            if has_claims:
+                await db.create_claims(vid, [
+                    {
+                        "text": f"Fact {i}",
+                        "timestamp_seconds": 5,
+                        "truth_percentage": truth,
+                        "confidence": 0.9,
+                        "reasoning": f"Reasoning {i}",
+                        "category": "fact",
+                        "sources": [
+                            {"title": "Source", "url": f"https://example.com/ch/{i}", "snippet": "Snippet"},
+                        ],
+                    },
+                    {
+                        "text": f"Opinion {i}",
+                        "timestamp_seconds": 15,
+                        "truth_percentage": 0,
+                        "confidence": 0.9,
+                        "reasoning": "Opinion",
+                        "category": "opinion",
+                        "sources": [],
+                    },
+                ])
+
+        capture_db_queries.reset()
+        resp = await client.get("/api/channels/FastChannel")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["channel"] == "FastChannel"
+        assert data["video_count"] == 3
+        assert [v["id"] for v in data["videos"]] == ["chv00000002", "chv00000001", "chv00000000"]
+        assert [(v["public_score"], v["claim_count"]) for v in data["videos"]] == [
+            (50, 0),
+            (100, 2),
+            (80, 2),
+        ]
+        assert data["avg_score"] == round((50 + 100 + 80) / 3, 1)
+
+        assert all("claim_sources" not in q.lower() for q in capture_db_queries.queries)
+        assert all("select * from claims" not in q.lower() for q in capture_db_queries.queries)
+        assert all("reasoning" not in q.lower() for q in capture_db_queries.queries)

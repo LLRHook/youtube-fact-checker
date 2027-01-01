@@ -69,9 +69,9 @@ class PublicVideoSummary(BaseModel):
 
 class PublicClaimDetail(BaseModel):
     text: str = ""
-    timestamp_seconds: float = 0
-    truth_percentage: int = 50
-    confidence: float = 0.5
+    timestamp_seconds: float | None = None
+    truth_percentage: int | None = None
+    confidence: float | None = None
     reasoning: str = ""
     category: ClaimCategory = ClaimCategory.FACT
     sources: list[Source] = []
@@ -102,5 +102,3 @@ class ChannelDetail(BaseModel):
     video_count: int = 0
     avg_score: float = 0
     videos: list[PublicVideoSummary] = []
-
-

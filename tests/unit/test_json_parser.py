@@ -56,3 +56,18 @@ class TestParseLlmJson:
         text = '[1] then {"a": 1}'
         result = parse_llm_json(text)
         assert result == [1]
+
+
+@pytest.mark.parametrize("raw", [
+    None, 7, "NaN", "-Infinity", '{"value":Infinity}', r'"\ud800"', r'{"\udfff": 1}',
+    '{"rows": [' + r'"\udfff"' + ']}', "[" * 128 + "1" + "]" * 128,
+    "[" * 1200 + "1" + "]" * 1200,
+])
+def test_reject_unsupported_values_and_depth(raw):
+    assert parse_llm_json(raw) is None
+
+
+def test_preserve_valid_unicode_and_wide_arrays():
+    assert parse_llm_json(r'"\ud83d\ude86"') == "🚆"
+    assert parse_llm_json("[" + ",".join("[]" for _ in range(200)) + "]") == [[]] * 200
+    assert parse_llm_json("[0.25, 18]") == [0.25, 18]

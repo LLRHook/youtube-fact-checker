@@ -7,9 +7,6 @@ durable Postgres, with the same transactions, row lookups, and public data API.
 from contextlib import asynccontextmanager
 import re
 
-import psycopg
-from psycopg.rows import dict_row
-
 _NOW = "to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
 
 
@@ -51,7 +48,10 @@ class _Query:
 
     async def _execute(self):
         query = _sql(self.query)
-        needs_id = bool(re.match(r"\s*INSERT\s+INTO\s+claims\b", query, re.IGNORECASE))
+        needs_id = (
+            bool(re.match(r"\s*INSERT\s+INTO\s+claims\b", query, re.IGNORECASE))
+            and not re.search(r"\bRETURNING\b", query, re.IGNORECASE)
+        )
         if needs_id:
             query += " RETURNING id"
         cursor = await self.connection.execute(query, self.parameters or None)
@@ -89,9 +89,33 @@ class Connection:
         await self._connection.rollback()
 
 
+def _options() -> dict:
+    from psycopg.rows import dict_row
+
+    return dict(row_factory=dict_row, connect_timeout=15)
+
+
 @asynccontextmanager
-async def connect(url):
-    async with await psycopg.AsyncConnection.connect(
-        url, row_factory=dict_row, connect_timeout=15
-    ) as connection:
+async def pool(url: str, size: int):
+    """A bounded pool for one server lifespan. Open connections only on demand."""
+    from psycopg_pool import AsyncConnectionPool
+
+    async with AsyncConnectionPool(
+        url, open=False, min_size=0, max_size=size, timeout=15, max_idle=90,
+        kwargs=_options(), check=AsyncConnectionPool.check_connection,
+    ) as connections:
+        yield connections
+
+
+@asynccontextmanager
+async def connect(url, connections=None, *, read_only: bool = False):
+    import psycopg
+
+    scope = (
+        connections.connection() if connections is not None
+        else await psycopg.AsyncConnection.connect(url, **_options())
+    )
+    async with scope as connection:
+        if read_only:
+            await connection.set_read_only(True)
         yield Connection(connection)

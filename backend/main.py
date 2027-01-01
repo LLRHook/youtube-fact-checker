@@ -9,12 +9,14 @@ import html as html_module
 import json as json_module
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 from urllib.parse import quote as url_quote
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
 
 from backend.config import settings, validate_settings
@@ -42,6 +44,7 @@ from backend.services.claim_extractor import extract_claims, close_anthropic_cli
 from backend.services.fact_checker import fact_check_all_claims, close_anthropic_client as close_async_anthropic
 from backend.services.search_service import close_http_client
 from backend import database as db
+from scripts import claim_ledger
 
 logging.basicConfig(
     level=logging.INFO,
@@ -68,18 +71,27 @@ _queue_task: asyncio.Task | None = None
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _queue_task
-    validate_settings()
-    await db.init_db()
-    _queue_task = asyncio.create_task(queue_processor())
-    yield
-    _queue_task.cancel()
-    try:
-        await _queue_task
-    except asyncio.CancelledError:
-        pass
-    await close_http_client()
-    await close_async_anthropic()
-    close_sync_anthropic()
+    async with db.storage():
+        if settings.ARCHIVE_ONLY:
+            # Verify this is an existing database. Never migrate or start the queue.
+            await db.count_videos(status="completed")
+            yield
+            return
+        validate_settings()
+        await db.init_db()
+        _queue_task = asyncio.create_task(queue_processor())
+        try:
+            yield
+        finally:
+            _queue_task.cancel()
+            try:
+                await _queue_task
+            except asyncio.CancelledError:
+                pass
+            _queue_task = None
+            await close_http_client()
+            await close_async_anthropic()
+            close_sync_anthropic()
 
 
 app = FastAPI(title="YouTube Fact Checker", version="1.0.0", lifespan=lifespan)
@@ -123,6 +135,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
+app.add_middleware(GZipMiddleware, minimum_size=1400, compresslevel=4)
 app.add_middleware(SecurityHeadersMiddleware)
 
 
@@ -153,9 +166,9 @@ async def process_video(task_id: str, video_id: str, youtube_url: str):
             summary = "No verifiable factual claims found in this video."
             processing_time = round(elapsed, 1)
 
-            await db.delete_claims_for_video(video_id)
             await db.update_video_results(
                 video_id,
+                claims_list=[],
                 title=transcript.title,
                 channel=transcript.channel,
                 duration_seconds=transcript.duration_seconds,
@@ -227,10 +240,9 @@ async def process_video(task_id: str, video_id: str, youtube_url: str):
 
         # Persist to DB before marking task completed so a DB failure
         # doesn't leave the frontend with phantom results.
-        await db.delete_claims_for_video(video_id)
-        await db.create_claims(video_id, checked_claims)
         await db.update_video_results(
             video_id,
+            claims_list=checked_claims,
             title=transcript.title,
             channel=transcript.channel,
             duration_seconds=transcript.duration_seconds,
@@ -379,7 +391,7 @@ def _build_completed_result(video: dict, claims: list[Claim]) -> CheckResult:
 
 
 def _build_video_summary(video: dict, claims: list[dict]) -> PublicVideoSummary:
-    """Build a PublicVideoSummary from a video row and its claims."""
+    """Build a PublicVideoSummary from a video row and its claim scoring rows."""
     return PublicVideoSummary(
         id=video["id"],
         title=video["title"],
@@ -515,6 +527,8 @@ def _channel_jsonld(name: str, count: int, avg_score: float, canonical: str) -> 
 @app.post("/api/check")
 async def check_video(req: CheckRequest, background_tasks: BackgroundTasks, request: Request):
     """Submit a YouTube video for fact-checking."""
+    if settings.ARCHIVE_ONLY:
+        raise HTTPException(status_code=403, detail="This archive only displays saved results.")
     if not is_valid_youtube_url(req.youtube_url):
         raise HTTPException(status_code=400, detail="Invalid YouTube URL.")
 
@@ -600,6 +614,8 @@ async def check_video(req: CheckRequest, background_tasks: BackgroundTasks, requ
 @app.get("/api/check/{task_id}")
 async def get_task_status(task_id: str):
     """Poll the status of a fact-check task."""
+    if settings.ARCHIVE_ONLY:
+        raise HTTPException(status_code=404, detail="Task polling is unavailable in the archive.")
     # Check in-memory first (in-flight tasks)
     if task_id in tasks:
         task = tasks[task_id]
@@ -674,12 +690,30 @@ def _calculate_public_score(claims: list[dict]) -> int:
     for c in claims:
         if c.get("category") != "fact":
             continue
-        conf = c.get("confidence", 0.5)
+        conf = c.get("confidence")
+        if conf is None:
+            conf = 0.5
+        truth = c.get("truth_percentage")
+        if truth is None:
+            truth = 50
         total_weight += conf
-        weighted_sum += c.get("truth_percentage", 50) * conf
+        weighted_sum += truth * conf
     if total_weight > 0:
         return max(0, min(100, round(weighted_sum / total_weight)))
     return 50  # No factual claims to score — return neutral
+
+
+@app.get("/api/compare")
+async def compare_saved(video: Annotated[list[str], Query()]):
+    """Read one bounded snapshot of completed claims without starting any checks."""
+    try:
+        query, params = claim_ledger.ledger_query(video)
+        async with db._db() as conn:
+            async with conn.execute(query, params) as cursor:
+                rows = await cursor.fetchall()
+        return JSONResponse(claim_ledger.build_ledger(rows))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.get("/api/videos")
@@ -696,8 +730,8 @@ async def public_list_videos(page: int = 1, limit: int = 50):
 
     videos = await db.list_videos(status="completed", limit=limit, offset=offset)
     video_ids = [v["id"] for v in videos]
-    all_claims = await db.get_claims_for_videos(video_ids)
-    items = [_build_video_summary(v, all_claims.get(v["id"], [])).model_dump() for v in videos]
+    claim_summaries = await db.get_claim_summaries_for_videos(video_ids)
+    items = [_build_video_summary(v, claim_summaries.get(v["id"], [])).model_dump() for v in videos]
     return {
         "items": items,
         "total": total,
@@ -715,8 +749,8 @@ async def public_get_video(video_id: str):
     """Public video detail."""
     if not _VIDEO_ID_PATTERN.match(video_id):
         raise HTTPException(status_code=404, detail="Video not found.")
-    video = await db.get_video(video_id)
-    if not video or video["status"] != "completed":
+    video = await db.get_public_video(video_id)
+    if not video:
         raise HTTPException(status_code=404, detail="Video not found.")
 
     claims = await db.get_claims_for_video(video_id)
@@ -724,15 +758,15 @@ async def public_get_video(video_id: str):
 
     public_claims = [
         PublicClaimDetail(
-            text=c["text"],
+            text=c["text"] or "",
             timestamp_seconds=c["timestamp_seconds"],
             truth_percentage=c["truth_percentage"],
             confidence=c["confidence"],
-            reasoning=c["reasoning"],
-            category=c["category"],
+            reasoning=c["reasoning"] or "",
+            category=c["category"] if c["category"] in ("fact", "opinion", "unclear") else ClaimCategory.UNCLEAR,
             sources=[
-                Source(title=s["title"], url=s["url"], snippet=s["snippet"])
-                for s in c.get("sources", [])
+                Source(title=s["title"] or "", url=s["url"], snippet=s["snippet"] or "")
+                for s in c.get("sources", []) if claim_ledger.web_link(s["url"])
             ],
         )
         for c in claims
@@ -777,9 +811,9 @@ async def public_get_channel(channel_name: str):
         raise HTTPException(status_code=404, detail="Channel not found.")
 
     video_ids = [v["id"] for v in videos]
-    all_claims = await db.get_claims_for_videos(video_ids)
+    claim_summaries = await db.get_claim_summaries_for_videos(video_ids)
 
-    video_summaries = [_build_video_summary(v, all_claims.get(v["id"], [])) for v in videos]
+    video_summaries = [_build_video_summary(v, claim_summaries.get(v["id"], [])) for v in videos]
 
     all_scores = [vs.public_score for vs in video_summaries]
     avg_score = round(sum(all_scores) / len(all_scores), 1) if all_scores else 0
@@ -853,15 +887,26 @@ async def sitemap():
 
 @app.get("/")
 async def serve_index():
+    if settings.ARCHIVE_ONLY:
+        return RedirectResponse("/videos")
     base = settings.BASE_URL
     html = _INDEX_TEMPLATE.replace("__CANONICAL_URL__", base)
     return HTMLResponse(html)
+
+
+@app.get("/compare")
+async def comparison_page():
+    return FileResponse(FRONTEND_DIR / "compare.html")
 
 
 @app.get("/videos")
 async def serve_videos_page():
     base = settings.BASE_URL
     html = _VIDEOS_TEMPLATE.replace("__CANONICAL_URL__", f"{base}/videos")
+    if settings.ARCHIVE_ONLY:
+        html = html.replace("Recent Fact Checks", "Saved Fact Checks").replace(
+            '<a href="/">Home</a>', '<span>Read-only archive</span>'
+        ).replace('<a href="/">Check one now!</a>', "")
     return HTMLResponse(html)
 
 
@@ -870,8 +915,8 @@ async def serve_video_page(video_id: str):
     if not _VIDEO_ID_PATTERN.match(video_id):
         return HTMLResponse(_inject_meta(_VIDEO_TEMPLATE, _video_fallback_meta(video_id)))
 
-    video = await db.get_video(video_id)
-    if not video or video["status"] != "completed":
+    video = await db.get_public_video(video_id)
+    if not video:
         return HTMLResponse(_inject_meta(_VIDEO_TEMPLATE, _video_fallback_meta(video_id)))
 
     base = settings.BASE_URL

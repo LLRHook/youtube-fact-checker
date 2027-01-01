@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <!--OFFLINE-->
+  <meta name="robots" content="noindex">
+  <meta name="referrer" content="no-referrer">
+  <title>Compare claims · YouTube Fact Checker</title>
+  <link rel="stylesheet" href="/compare.css">
+</head>
+<body>
+  <a class="skip" href="#evidence">Skip to evidence</a>
+  <header>
+    <div class="wrap mast">
+      <div class="brand">
+        <svg aria-hidden="true" width="30" height="24" viewBox="0 0 30 24" fill="none">
+          <rect x="1" y="1" width="28" height="22" rx="6" fill="currentColor"/>
+          <path d="M8 12l5 5L23 7" stroke="white" stroke-linecap="round" stroke-linejoin="round" stroke-width="3"/>
+        </svg>
+        <span>YouTube Fact Checker</span>
+      </div>
+      <nav aria-label="Comparison tools">
+        <a id="edit" href="/videos" hidden>Change videos</a>
+        <button id="theme" type="button">Switch theme</button>
+        <button type="button" class="primary" id="save" hidden>Export JSON</button>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap">
+    <section class="intro" aria-labelledby="title">
+      <div class="eyebrow" id="mode">Saved assessments</div>
+      <h1 id="title">Compare claims</h1>
+      <p>Follow the wording and sources across videos. Scores are saved model estimates. A repeated link is not independent evidence.</p>
+    </section>
+    <noscript>Enable JavaScript to compare saved claims or use the JSON export.</noscript>
+    <div role="status" id="notice" hidden></div>
+    <div id="reader" hidden>
+      <details id="set">
+        <summary id="coverage"></summary>
+        <ul id="videos"></ul>
+        <p>Dates show when the archive recorded a video or claim. It does not record when a linked article was written or updated.</p>
+      </details>
+      <div class="columns">
+        <section id="queue" aria-labelledby="list-title">
+          <div class="list-head">
+            <h2 id="list-title" tabindex="-1">Claim groups</h2>
+            <span id="count" aria-live="polite"></span>
+          </div>
+          <label class="sr" for="find">Find wording, sources, videos or channels</label>
+          <input type="search" id="find" placeholder="Find wording or sources…" autocomplete="off" maxlength="200">
+          <label class="sr" for="filter">Filter claim groups</label>
+          <select id="filter">
+            <option value="all">All claims</option>
+            <option value="many">Across videos</option>
+            <option value="shared">Reused source links</option>
+            <option value="review">Needs review</option>
+            <option value="unlinked">No source links</option>
+          </select>
+          <ol id="choices"></ol>
+          <div class="pager" id="paging">
+            <button type="button" id="prev">Previous</button>
+            <span id="page"></span>
+            <button type="button" id="next">Next</button>
+          </div>
+          <button type="button" class="reset" id="clear" hidden>Clear filters</button>
+        </section>
+        <section id="evidence" tabindex="-1" aria-labelledby="detail-title">
+          <div class="heading">
+            <h2 id="detail-title">Evidence</h2>
+            <button type="button" class="mobile" id="back">Claim groups ↑</button>
+          </div>
+          <div id="pin-bar" hidden>
+            <span id="pin-description"></span>
+            <button type="button" id="release">Unpin</button>
+          </div>
+          <div id="detail"></div>
+        </section>
+      </div>
+    </div>
+    <footer>Claims with the same text after adjusting case and spacing share a group. Numbers, punctuation and negation stay distinct. Source links open in a new tab when you choose one.</footer>
+  </main>
+  <script id="snapshot" type="application/json"><!--SAVED_RESULTS--></script>
+  <script src="/compare.js"></script>
+</body>
+</html>

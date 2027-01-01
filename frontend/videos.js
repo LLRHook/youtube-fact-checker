@@ -8,6 +8,36 @@ const pageLimit = 50;
 let searchTimer = null;
 let _fetchController = null;
 
+const pickLimit = 20;
+let picked = readSelection();
+
+function readSelection() {
+  const params = new URLSearchParams(location.search);
+  return new Set(params.getAll('pick').filter(id => /^[a-zA-Z0-9_-]{11}$/.test(id)).slice(0,pickLimit));
+}
+
+function listingUrl(page) {
+  const url = new URL(location.pathname,location.origin);
+  if (page>1) url.searchParams.set('page',page);
+  for(const id of picked) url.searchParams.append('pick',id);
+  return url.pathname + url.search;
+}
+
+function updateComparison(writeUrl = false) {
+  const link = document.getElementById('compare-open');
+  const label = document.getElementById('picked-count');
+  label.textContent = picked.size + ' of ' + pickLimit + ' selected';
+  link.hidden = !picked.size;
+  document.getElementById('clear-picks').hidden = !picked.size;
+  const params = new URLSearchParams([...picked].map(id=>['video',id]));
+  link.href = '/compare?' + params;
+  for(const box of document.querySelectorAll('input[data-pick]')){
+    box.checked = picked.has(box.dataset.pick);
+    box.disabled = !box.checked && picked.size >= pickLimit;
+  }
+  if(writeUrl) history.replaceState({page:currentPage},'',listingUrl(currentPage));
+}
+
 function debouncedApplyFilters() {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(applyFilters, 200);
@@ -16,13 +46,28 @@ function debouncedApplyFilters() {
 document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('search-input').addEventListener('input', () => { debouncedApplyFilters(); toggleClearBtn(); });
   document.getElementById('sort-select').addEventListener('change', applyFilters);
+  document.getElementById('video-grid').addEventListener('change', e => {
+    const box=e.target.closest('input[data-pick]');
+    if (!box) return;
+    if(box.checked && picked.size<pickLimit) picked.add(box.dataset.pick);
+    if(!box.checked) picked.delete(box.dataset.pick);
+    updateComparison(true);
+  });
+  document.getElementById('clear-picks').addEventListener('click', () => {
+    picked.clear();
+    updateComparison(true);
+    document.getElementById('search-input').focus();
+  });
+  updateComparison();
   const params = new URLSearchParams(window.location.search);
   const initialPage = Math.max(1, parseInt(params.get('page'), 10) || 1);
   loadVideos(initialPage);
 });
 
 window.addEventListener('popstate', (e) => {
-  const page = (e.state && e.state.page) || 1;
+  picked = readSelection();
+  updateComparison();
+  const page = Number(new URLSearchParams(location.search).get("page")) || 1;
   const skel = document.getElementById('videos-skeleton');
   if (skel) skel.style.display = '';
   document.getElementById('video-grid').innerHTML = '';
@@ -41,12 +86,13 @@ async function loadVideos(page) {
     const resp = await fetch(`/api/videos?page=${page}&limit=${pageLimit}`, { signal: myController.signal });
     if (!resp.ok) throw new Error('Failed to load videos');
     const data = await resp.json();
+    if (_fetchController !== myController) return;
     allVideos = data.items;
     totalVideos = data.total;
     currentPage = data.page;
     totalPages = data.pages;
     // Sync URL if backend clamped the page number
-    const expectedUrl = currentPage > 1 ? `?page=${currentPage}` : window.location.pathname;
+    const expectedUrl = listingUrl(currentPage);
     if (page !== currentPage) {
       history.replaceState({ page: currentPage }, '', expectedUrl);
     }
@@ -122,7 +168,14 @@ function renderGrid(videos) {
   empty.style.display = 'none';
 
   const query = document.getElementById('search-input').value.toLowerCase().trim();
-  grid.innerHTML = videos.map(v => buildVideoCardHtml(v, { query, showChannel: true })).join('');
+  grid.innerHTML = videos.map(v => `<div class="pickable">
+    ${buildVideoCardHtml(v, {query,showChannel:true})}
+    <label class="pick-video">
+      <input type="checkbox" data-pick="${escapeHtml(v.id)}" aria-label="Compare ${escapeHtml(v.title||v.id)}">
+      Include in comparison
+    </label>
+  </div>`).join('');
+  updateComparison();
   addThumbErrorHandlers(grid);
 }
 
@@ -136,7 +189,7 @@ function renderPagination() {
   }
 
   let html = '';
-  html += `<button class="page-btn" ${currentPage <= 1 ? 'disabled' : ''} data-page="${currentPage - 1}" aria-label="Previous page">&laquo; Prev</button>`;
+  html += `<button class="page-btn" ${currentPage <= 1 ? 'disabled' : ''} data-page="${currentPage - 1}" aria-label="Previous page">&laquo; Previous</button>`;
 
   const maxButtons = 5;
   let startPage = Math.max(1, currentPage - Math.floor(maxButtons / 2));
@@ -175,7 +228,7 @@ function goToPage(page) {
     searchInput.value = '';
     toggleClearBtn();
   }
-  const url = page > 1 ? `?page=${page}` : window.location.pathname;
+  const url = listingUrl(page);
   history.pushState({ page }, '', url);
   loadVideos(page);
 }

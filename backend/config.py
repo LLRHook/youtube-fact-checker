@@ -25,6 +25,8 @@ class Settings:
     FACT_CHECK_CONCURRENCY: int = _int_env("FACT_CHECK_CONCURRENCY", 3, 1, 10)
     DATABASE_PATH: str = os.getenv("DATABASE_PATH", "data/factchecker.db")
     DATABASE_URL: str = os.getenv("DATABASE_URL", "")
+    POSTGRES_POOL_SIZE: int = _int_env("POSTGRES_POOL_SIZE", 4, 0, 16)
+    ARCHIVE_ONLY: bool = os.getenv("ARCHIVE_ONLY", "").lower() in {"true", "1", "yes"}
     DAILY_VIDEO_LIMIT: int = _int_env("DAILY_VIDEO_LIMIT", 20, 1, 1000)
     IP_DAILY_LIMIT: int = _int_env("IP_DAILY_LIMIT", 3, 1, 100)
     QUEUE_INTERVAL_MINUTES: int = _int_env("QUEUE_INTERVAL_MINUTES", 60, 1, 1440)
